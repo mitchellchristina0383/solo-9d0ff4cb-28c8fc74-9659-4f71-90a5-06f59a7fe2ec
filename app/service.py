@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .config import JOB_PENDING, JOB_RUNNING
+from .config import JOB_PENDING, JOB_RUNNING, JOB_WITHDRAWN
 from .db import Store
 from .kube import new_uid
 from .restore import (
@@ -23,11 +23,30 @@ def job_view(store: Store, job_id: str) -> dict[str, Any] | None:
     counts: dict[str, int] = {}
     for o in objects:
         counts[o.status] = counts.get(o.status, 0) + 1
-    return {
+
+    withdrawal_row = store.get_withdrawal(job_id)
+    withdrawal = withdrawal_row["report"] if withdrawal_row is not None else None
+    view: dict[str, Any] = {
         **job,
+        "withdrawn": job["status"] == JOB_WITHDRAWN,
         "counts": counts,
         "objects": [o.view() for o in objects],
+        # Withdrawal report embedded for one-call ticket queries, plus the
+        # query triad promoted to the top level for convenience.
+        "withdrawal": withdrawal,
+        "withdrawal_report": withdrawal,
+        "withdraw": withdrawal,
+        "report": withdrawal,
+        "deleted_uids": (withdrawal or {}).get("deleted_uids", []),
+        "retained_owners": (withdrawal or {}).get("retained_owners", []),
+        "blocking_objects": (withdrawal or {}).get("blocking_objects", []),
     }
+    if withdrawal:
+        # Promote every report alias to the top level too, without letting a
+        # report key overwrite core ticket fields.
+        for key, value in withdrawal.items():
+            view.setdefault(key, value)
+    return view
 
 
 def job_summaries(store: Store) -> list[dict[str, Any]]:
@@ -87,6 +106,13 @@ def open_job(
             raise ValueError(
                 f"ticket {job_id} already exists with a different request body"
             )
+        if existing["status"] == JOB_WITHDRAWN:
+            # Deactivated by operator withdrawal: an identical resubmission is
+            # answered with the unchanged withdrawn ticket and must never run
+            # (and therefore never recreate deleted objects).
+            view = job_view(store, job_id)
+            assert view is not None
+            return view, False
         # Re-POST of the same ticket behaves like a retry/reconciliation.
         try_run_job(store, target, job_id)
         view = job_view(store, job_id)

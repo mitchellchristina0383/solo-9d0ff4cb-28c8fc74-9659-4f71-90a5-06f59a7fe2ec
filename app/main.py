@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import __version__
 from .config import default_db_path
 from .db import Store
+from .demo import seed_withdrawal_demo
 from .restore import JobValidationError, try_run_job
 from .schemas import (
     FOREIGN_OBJECT_EXAMPLE,
@@ -26,9 +27,16 @@ from .schemas import (
     JobSummaryOut,
     RestoreJobCreate,
     TargetObjectOut,
+    WithdrawalReportOut,
 )
 from .service import job_summaries, job_view, open_job
 from .target import SimulatedTarget, TargetConflict
+from .withdraw import (
+    WithdrawBusy,
+    WithdrawCommitError,
+    execute_withdrawal,
+    preview_withdrawal,
+)
 
 logger = logging.getLogger("restore")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -66,9 +74,15 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
             "Owners are restored first; ownerReference UIDs are rewritten to "
             "the UIDs confirmed in the target. Tickets are idempotent and "
             "survive restarts.\n\n"
-            "**Quick demo in /docs:** open `POST /api/restore-jobs`, use the "
-            "prefilled `restore-demo-0001` example (one lost receipt), call it "
-            "once, then call `POST /api/restore-jobs/restore-demo-0001/retry`."
+            "**Withdraw a wrong-backup ticket:** call "
+            "`POST /api/demo/withdrawal-scenario` for a one-click scene, copy "
+            "the returned `job_id`, then call "
+            "`POST /api/restore-jobs/{job_id}/withdraw` and "
+            "`GET /api/restore-jobs/{job_id}/withdrawal`.\n\n"
+            "**Quick restore demo in /docs:** open `POST /api/restore-jobs`, "
+            "use the prefilled `restore-demo-0001` example (one lost receipt), "
+            "call it once, then call "
+            "`POST /api/restore-jobs/restore-demo-0001/retry`."
         ),
         lifespan=lifespan,
     )
@@ -156,12 +170,171 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
     def retry_restore_job(job_id: str) -> dict[str, Any]:
         store: Store = app.state.store
         target: SimulatedTarget = app.state.target
-        if store.get_job(job_id) is None:
+        job = store.get_job(job_id)
+        if job is None:
             raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        if job["status"] == "withdrawn":
+            # Deactivated: answer with the unchanged ticket, never run it.
+            return job_view(store, job_id)  # type: ignore[return-value]
         ran = try_run_job(store, target, job_id)
         if not ran:
             raise HTTPException(status_code=409, detail={"message": f"ticket {job_id} is already being processed"})
-        return job_view(store, job_id)  # type: ignore[return-value]
+        view = job_view(store, job_id)
+        # Lost a race with a concurrent withdrawal: the pass refused to run.
+        if view is not None and view["status"] == "withdrawn":
+            return view
+        return view  # type: ignore[return-value]
+
+    # ---------------- withdrawal / recall ----------------
+
+    def _withdraw_or_404(job_id: str) -> dict[str, Any]:
+        store: Store = app.state.store
+        if store.get_job(job_id) is None:
+            raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        try:
+            report = execute_withdrawal(store, job_id)
+        except WithdrawBusy as exc:
+            raise HTTPException(status_code=409, detail={"message": str(exc), "job_id": job_id})
+        except WithdrawCommitError as exc:
+            raise HTTPException(status_code=500, detail={"message": str(exc)})
+        if report is None:
+            raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        view = job_view(store, job_id)
+        assert view is not None
+        view["idempotent"] = bool(report.get("idempotent"))
+        return view
+
+    @app.post(
+        "/api/restore-jobs/{job_id}/withdraw",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        summary=(
+            "Withdraw (recall) a wrong-backup ticket: delete its created "
+            "objects except owners still referenced by out-of-ticket objects"
+        ),
+    )
+    @app.post(
+        "/api/restore-jobs/{job_id}/recall",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="Alias of POST /api/restore-jobs/{job_id}/withdraw",
+    )
+    @app.post(
+        "/api/restore-jobs/{job_id}/revoke",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="Alias of POST /api/restore-jobs/{job_id}/withdraw",
+    )
+    @app.post(
+        "/api/restore-jobs/{job_id}/cancel",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="Alias of POST /api/restore-jobs/{job_id}/withdraw",
+    )
+    @app.delete(
+        "/api/restore-jobs/{job_id}",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="DELETE alias: withdraw (recall) the ticket and clean its objects",
+    )
+    def withdraw_restore_job(job_id: str) -> dict[str, Any]:
+        return _withdraw_or_404(job_id)
+
+    @app.post(
+        "/api/restore-jobs/{job_id}/withdrawal",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="Alias of POST /api/restore-jobs/{job_id}/withdraw",
+    )
+    def withdraw_restore_job_alias(job_id: str) -> dict[str, Any]:
+        return _withdraw_or_404(job_id)
+
+    @app.post(
+        "/api/withdrawals/{job_id}",
+        response_model=JobOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="Compatibility alias for ticket withdrawal",
+    )
+    def withdraw_by_toplevel_alias(job_id: str) -> dict[str, Any]:
+        return _withdraw_or_404(job_id)
+
+    def _withdrawal_report_or_404(job_id: str) -> dict[str, Any]:
+        store: Store = app.state.store
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        row = store.get_withdrawal(job_id)
+        if row is None:
+            preview = preview_withdrawal(store, job_id)
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "message": (
+                        f"ticket {job_id} has not been withdrawn yet; "
+                        "live reference analysis included as 'preview'"
+                    ),
+                    "job_id": job_id,
+                    "preview": preview,
+                },
+            )
+        return row["report"]
+
+    @app.get(
+        "/api/restore-jobs/{job_id}/withdrawal",
+        response_model=WithdrawalReportOut,
+        tags=["withdrawal"],
+        summary="Query deleted UIDs, retained owners and blocking objects by ticket number",
+    )
+    def get_withdrawal(job_id: str) -> dict[str, Any]:
+        return _withdrawal_report_or_404(job_id)
+
+    @app.get(
+        "/api/restore-jobs/{job_id}/withdraw",
+        response_model=WithdrawalReportOut,
+        tags=["withdrawal"],
+        summary="Alias of GET /api/restore-jobs/{job_id}/withdrawal",
+    )
+    def get_withdrawal_alias(job_id: str) -> dict[str, Any]:
+        return _withdrawal_report_or_404(job_id)
+
+    @app.get(
+        "/api/withdrawals/{job_id}",
+        response_model=WithdrawalReportOut,
+        tags=["withdrawal"],
+        include_in_schema=False,
+        summary="Compatibility alias for the withdrawal report",
+    )
+    def get_withdrawal_toplevel_alias(job_id: str) -> dict[str, Any]:
+        return _withdrawal_report_or_404(job_id)
+
+    @app.get(
+        "/api/restore-jobs/{job_id}/withdrawal/preview",
+        response_model=WithdrawalReportOut,
+        tags=["withdrawal"],
+        summary="Dry-run owner-reference analysis without deleting or deactivating",
+    )
+    def preview_withdrawal_route(job_id: str) -> dict[str, Any]:
+        report = preview_withdrawal(app.state.store, job_id)
+        if report is None:
+            raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        return report
+
+    # ---------------- one-click /docs demo setup ----------------
+
+    @app.post(
+        "/api/demo/withdrawal-scenario",
+        status_code=201,
+        tags=["demo"],
+        summary="One-click setup for the /docs withdrawal demonstration",
+    )
+    def seed_withdrawal_scenario() -> dict[str, Any]:
+        return seed_withdrawal_demo(app.state.store, app.state.target)
 
     # ---------------- lenient single endpoint for raw K8s JSON ----------------
 

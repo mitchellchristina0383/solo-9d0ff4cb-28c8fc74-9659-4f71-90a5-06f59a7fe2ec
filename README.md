@@ -88,6 +88,44 @@ curl -s -X POST localhost:8000/api/restore-jobs \
   -H 'Content-Type: application/json' --data @examples/collision-request.json
 ```
 
+### C. 用错备份 → 按单号撤回，并按属主引用保留仍被依赖的对象
+
+最省事的 /docs 路径（一键造场景）：
+
+1. 打开 **`POST /api/demo/withdrawal-scenario`**（demo 分组）→ **Execute**。
+   服务会开一张唯一单号 `withdraw-demo-xxxxxxxxxxxx` 的单子，恢复
+   `Deployment/app → ReplicaSet/app-rs → Pod/app-pod` 链、`Secret/db-credentials`、
+   `ConfigMap/base-config`，并让 `ConfigMap/lost-config` 丢一次回执（目标其实已建成）；
+   随后种入 3 个**单外对象**，用改写后的真实新 UID 建立 ownerReference：
+   - `ConfigMap/extra-direct` 直接属主指向 `Deployment/app`；
+   - `ConfigMap/ext-top → ConfigMap/ext-base → Secret/db-credentials` 是一条
+     “单外 → 单外 → 本单”的属主链。
+   响应里直接给出 `job_id`、`preview`（预计删 4 / 保留 2 属主 / 3 阻挡对象）和下一步路径。
+2. 复制 `job_id`，打开 **`POST /api/restore-jobs/{job_id}/withdraw`** →
+   Try it out，粘入单号，Execute（无请求体）。
+   - 工单变 **`withdrawn`**；
+   - `withdrawal.deleted_uids` 含 4 个 UID：`app-rs`、`app-pod`、`base-config`，
+     以及**丢了回执但按目标来源查到并删除的 `lost-config` 真实 UID**；
+   - `retained_owners` 保留 **`Deployment/app`、`Secret/db-credentials`**
+     （各带 `blocked_by` 与 `reference_paths`）；RS/Pod 虽是 Deployment 的后代也照删
+     ——保留不向下传播；
+   - `blocking_objects` 列出 `extra-direct`、`ext-base`、`ext-top`
+     （各带 `blocks`），即“阻挡清理的对象”。
+3. 用 **`GET /api/restore-jobs/{job_id}/withdrawal`** 按单号随时查
+   `deleted_uids / retained_owners / blocking_objects`；
+   `GET /api/restore-jobs/{job_id}` 的顶层和 `withdrawal` 字段里也带同样三份结果。
+4. `GET /api/target/objects?namespace=wd-xxxxxxxx` 只剩 **5** 个对象：
+   2 个保留的本单属主 + 3 个单外对象。
+5. 再点 **`POST .../retry`**、重交原单或重启容器：单子始终 `withdrawn`，
+   已删对象**不会被重建**。
+
+也可以先 **`GET /api/restore-jobs/{job_id}/withdrawal/preview`** 只分析不执行；
+最终删留以点下 `POST .../withdraw` 提交瞬间重新分析的现存引用为准。
+
+手工构造“单外依赖”也很简单：正常恢复后 `GET` 单号拿到某对象的 `target_uid`，
+再 `POST /api/target/objects` 种一个带
+`metadata.ownerReferences[].uid = <target_uid>` 的对象即可。
+
 ---
 
 ## 3. HTTP 接口
@@ -98,6 +136,10 @@ curl -s -X POST localhost:8000/api/restore-jobs \
 | `GET /api/restore-jobs` | 单号列表 + 状态计数 |
 | `GET /api/restore-jobs/{job_id}` | **按单号查各对象状态、属主键、新 UID、尝试次数、说明** |
 | `POST /api/restore-jobs/{job_id}/retry` | 重试/继续原单（幂等对账） |
+| **`POST /api/restore-jobs/{job_id}/withdraw`** | **按单号撤回**：删本单来源对象，保留单外对象及其属主链仍依赖的本单属主；正在恢复返回 409；删对象+停用单原子生效 |
+| **`GET /api/restore-jobs/{job_id}/withdrawal`** | **按单号查 `deleted_uids`、`retained_owners`（含 `blocked_by`/路径）、`blocking_objects`**；未撤回时 404 并在 `detail.preview` 给实时分析 |
+| `GET /api/restore-jobs/{job_id}/withdrawal/preview` | 撤回前演练：只做引用分析，不删不停用 |
+| `POST /api/demo/withdrawal-scenario` | 一键造好“丢回执 + 3 个单外依赖”的撤回演示场景（/docs 可见） |
 | `POST /api/restore` | 宽松入口：单个 K8s 对象 / 对象数组 / `v1/List` / 标准信封 |
 | `GET /api/target/objects?namespace=` | 查看模拟目标中的对象（含完整 manifest、新 UID、来源标记） |
 | `POST /api/target/objects` | 向模拟目标种入“外来对象”，用于撞名实验 |
@@ -126,15 +168,17 @@ curl -s -X POST localhost:8000/api/restore-jobs \
 ```
 app/
   main.py      # FastAPI 应用工厂、路由、启动时恢复 stale running 工单
-  schemas.py   # Pydantic 模型 + /docs 内置示例
-  service.py   # 开工单、请求哈希、视图组装
-  restore.py   # 校验（多属主/环/命名空间/重名）、拓扑排序、恢复状态机
+  schemas.py   # Pydantic 模型 + /docs 内置示例（含撤回报告模型）
+  service.py   # 开工单、请求哈希、视图组装（视图内嵌撤回报告）
+  restore.py   # 校验（多属主/环/命名空间/重名）、拓扑排序、恢复状态机、工单锁
+  withdraw.py  # 撤回：来源扫描、ownerReference 引用图分析、两阶段提交、409/回滚
+  demo.py      # POST /api/demo/withdrawal-scenario 一键演示场景
   target.py    # 模拟新集群：唯一约束、新 UID、丢回执故障
-  db.py        # SQLite 表与事务（jobs / objects / target_objects / fault_rules）
+  db.py        # SQLite 表与事务（jobs/objects/target_objects/fault_rules/withdrawals）
   kube.py      # manifest 清洗、来源注解、ownerReference 改写
   config.py    # 状态常量与 DB 路径
-scripts/e2e_check.py   # 真 uvicorn 进程 + SIGTERM/重启 的端到端断言
-tests/                 # 18 个 pytest + FastAPI TestClient 用例
+scripts/e2e_check.py   # 真 uvicorn 进程 + SIGTERM/重启 的端到端断言（含撤回场景）
+tests/                 # 38 个 pytest + FastAPI TestClient 用例（其中撤回 20 个）
 examples/              # 可直接 @file 提交的 JSON
 Dockerfile docker-compose.yml
 ```
@@ -200,13 +244,111 @@ pending` 就判 `incomplete`，提示重试；全部确认后，按是否存在�
   幂等对账（e2e 中用“手动把单子置 running 再重启”验证了自动续跑）。
 - 单工单一把进程内非阻塞锁，重复点 retry 不会并发执行，正在跑时返回 409。
 
+### 撤回（withdraw）的实现要点
+
+- **以目标侧创建来源为准**：清理集合来自
+  `target_objects.provenance_job = <单号>`（创建时写入的
+  `restore.example.io/job-id` 注解落库列），而**不是**工单对象表的状态。
+  因此 `receipt_lost`（目标行已提交、调用方没收到 UID）的对象一样会被删，
+  报告里给出从目标行查到的真实 UID，并回填到工单对象审计行。
+- **引用图只认同命名空间现存 UID**：`analyze_namespace` 只
+  `target_list(namespace)`，用每行的 `uid` 建索引，依赖边取自其
+  `manifest.metadata.ownerReferences[].uid`；UID 解析不到现存同命名空间对象
+  （或属于别的命名空间）就不算依赖。从**每个单外对象**
+  （`provenance_job != 本单`，含无来源的外来对象和别的恢复单）向上 BFS，
+  沿属主链到达的本单对象全部标 `retained`，并记录
+  “阻挡对象 → … → 保留属主”的最短路径；有环用 `prev` 去重兜底。
+- **保留不向下传播**：只保留“单外对象沿属主链仍依赖”的祖先；保留属主下面
+  的本单 RS/Pod 等后代仍在删除集合里。其余本单对象全部删除。
+- **分析不挡其他命名空间，提交以当时引用为准**：
+  `GET .../withdrawal/preview`（以及未撤回时 `GET .../withdrawal` 的
+  `detail.preview`）只做一次短锁快照读，图遍历在锁外，不拿工单锁；分析期间
+  其他命名空间（乃至本单 preview）都能继续。真正
+  `POST .../withdraw` 时先抢单工单锁，再在 `store._lock` 内**重新做一次引用
+  分析**，据此决定最终删留——preview 之后新出现/消失的引用会被纳入。
+- **正在恢复 → 409**：撤回与恢复引擎共用 `_job_lock(job_id)` 非阻塞抢锁；
+  锁被持有、或工单持久化状态为 `running` 时直接 409，不动任何数据。
+- **删除与停用原子提交**：`Store.apply_withdrawal` 在同一个 SQLite 事务里
+  执行目标行 `DELETE`、工单对象状态改写
+  （`withdrawn_deleted / withdrawn_retained / withdrawn_discarded`）、
+  `jobs.status='withdrawn'` 和 `withdrawals` 报告插入，最后一次 commit；
+  任一步异常都 `rollback()`，目标对象与原单保持原状（有用主键冲突注入的
+  回滚测试）。
+- **停用后不能再创建**：`withdrawn` 是持久化终态。`_run_job` 入口看到它直接
+  返回（启动 stale 续跑、直接调 `try_run_job` 的最终防线）；`/retry` 返回
+  200 + `withdrawn` 视图但不执行；同体重交在 `open_job` 中跳过执行、原样
+  返回停用单（异重体仍 409）；重启后状态与报告都在，启动恢复只捞
+  `running`，不会碰 `withdrawn`。已删对象因此不会被“对账重建”。
+- **按单号查询**：`GET /api/restore-jobs/{id}/withdrawal` 返回完整报告；
+  `GET /api/restore-jobs/{id}` 顶层也冗余了 `deleted_uids`、
+  `retained_owners`、`blocking_objects` 和完整 `withdrawal`。为兼容不同调用
+  习惯，另提供 `/withdraw`(GET)、`/recall`、`/revoke`、`/cancel`、
+  `DELETE /api/restore-jobs/{id}` 以及 `/api/withdrawals/{id}` 等等价别名
+  （多数在 /docs 中隐藏，避免干扰主路径）。
+
 ---
 
 ## 5. 实测结果
 
-本环境没有 Docker daemon / docker CLI，因此 Compose 文件只做了 YAML 解析
-校验，**镜像构建和 `docker compose up` 需在有 Docker 的环境执行**；应用本身
-已用等价的本地 uvicorn + 同一个 SQLite 卷完整实测：
+### 本交付环境（实际执行）
+
+沙箱是一个无 `docker` CLI / 守护进程、无 `/var/run/docker.sock`、
+`CapEff=0`、`unshare -U` 被禁的容器，因此**无法在这里真正执行
+`docker compose up --build`**（也无法跑 rootless dockerd）。已做的等价与校验：
+
+- `docker-compose.yml` 通过 PyYAML 解析与结构核对（service/端口/环境变量/
+  命名卷）；`Dockerfile` 与依赖面均未改动，新代码都在 `COPY app ./app`
+  目录内、未新增第三方依赖；
+- 用与 Compose **完全相同的启动命令**
+  `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`
+  + 文件型 `RESTORE_DB_PATH` 真实起服务，`/healthz=200`、`/docs=200`、
+  `/openapi.json` 合法且包含全部撤回路径，并用真实 HTTP 跑通一键演示场景：
+  6 个本单来源对象（含 1 个丢回执）+ 3 个单外依赖 → 预览 `删4/留2/阻挡3` →
+  撤回后目标命名空间恰剩 5 个对象，retry 不重建。
+- `python -m pytest tests/ -q`：**38 passed**（原 18 个全部保持通过 +
+  新增 `tests/test_withdraw.py` 20 个）。新增覆盖：
+  - 全量删除与 `deleted_uids` 报告；丢回执对象按目标真实 UID 删除并回填；
+  - 单外对象直接引用保留属主、外部属主链 `外→外→本单`、引用叶子后向上保留
+    整条本单属主链、保留不向下传播；
+  - 解析不到的 UID / 跨命名空间 UID 不构成依赖；别的恢复单算单外对象；
+  - 别的命名空间恢复与对象不受影响；preview 后新增引用以提交时为准；
+  - 持锁 409（且 preview 的 `restore_in_progress=true`）、状态 `running` 409；
+  - pending 单可撤回；二次撤回幂等；未知单 404；未撤回 GET 报告 404 带 preview；
+  - 撤回后 retry 200/withdrawn 不重建、同体重交不重建（异重体仍 409）、
+    **换“进程”同 DB + `resume_stale=True` 重启**后报告仍在且不复活；
+  - 注入报告表主键冲突：提交返回 500，目标 3 对象、工单 `completed`、
+    对象 `created` 全部原状保留，排除故障后可正常撤回；
+  - 一键 demo 端到端；一批路径别名（recall/revoke/cancel/DELETE/withdrawal）。
+- `python scripts/e2e_check.py`：真实启动两次 uvicorn（中间 SIGTERM +
+  改写 `crash-midpass` 为 `running`），在原有 A/B/C 场景外新增
+  **Scenario D 撤回**与重启后断言，输出
+  **`ALL E2E CHECKS PASSED`**（含 `/docs` 可访问、丢回执、撞名、撤回删留、
+  重启后撤回报告存活且 retry 不复活、stale running 自动恢复）。
+
+> 上面的 pytest/e2e 数字来自本次交付前的真实运行；Python 依赖按
+> `requirements-dev.txt` 锁定版本安装（fastapi 0.165.0 / pydantic 2.14.4 /
+> httpx 0.28.1 / pytest 9.2.0 等）。
+
+### 在有 Docker 的机器上你应看到
+
+```bash
+docker compose up --build
+# 打开 http://localhost:8000/docs
+# 1) POST /api/demo/withdrawal-scenario -> Execute，复制 job_id
+# 2) POST /api/restore-jobs/{job_id}/withdraw   -> Execute
+# 3) GET  /api/restore-jobs/{job_id}/withdrawal -> Execute
+```
+
+等价的本地 Python 自测（无 Docker 时，CI/本交付即用此方式）：
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+python -m pytest tests/ -q          # 38 passed
+python scripts/e2e_check.py         # 真 uvicorn + 重启 + 全链路断言，ALL PASS
+```
+
+旧的基础实测记录（撤回功能加入前）：
 
 - `python -m pytest tests/ -q`：**18 passed**
   - 正常三层属主链与新 UID/ownerRef 改写；
@@ -223,9 +365,13 @@ pending` 就判 `incomplete`，提示重试；全部确认后，按是否存在�
 
 ## 6. 余项与已知边界
 
-1. **未在本沙箱实跑 Docker**：无 docker 可执行文件/守护进程；`Dockerfile`
-   与 `docker-compose.yml` 按标准 python:3.11-slim + 命名卷编写并通过 YAML
-   校验，首次在有 Docker 的机器上 `--build` 即会联网装锁定版本依赖。
+1. **仍未在本沙箱实跑 Docker**：交付环境无 docker 可执行文件/守护进程、
+   无 socket、无 capabilities 且禁止 user namespace，无法
+   `docker compose up --build`。本次只做了 Compose YAML/规格校验，并用
+   **同一条 uvicorn 命令 + 文件 SQLite** 完成真实 HTTP/e2e 验证。
+   `Dockerfile` 与 `docker-compose.yml` 沿用标准 python:3.11-slim + 命名卷，
+   新模块都在 `COPY app` 目录内、未新增第三方依赖，首次在有 Docker 的机器
+   上 `--build` 即会联网安装锁定版本依赖。
 2. **单副本假设**：SQLite + 进程内工单锁只支持一个 uvicorn worker/副本
    （Compose 未开多副本）。水平扩展需换 Postgres/etcd 并加工单租约。
 3. **目标是本地模拟器**，不是真正的 Kubernetes。接真集群时新增一个

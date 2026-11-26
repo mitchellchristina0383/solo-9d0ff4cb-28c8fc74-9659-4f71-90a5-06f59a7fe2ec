@@ -178,6 +178,97 @@ def phase_collision(client: httpx.Client) -> None:
     check(foreign["uid"] == "foreign-fixed-uid", "foreign object left untouched")
 
 
+def phase_withdraw(client: httpx.Client) -> None:
+    print("\n=== Scenario D: withdraw wrong-backup ticket with dependency retention ===")
+    ns = "cleanup"
+    objects = dep_rs_pod(prefix="clean", namespace=ns)
+    objects.append(
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "lost-cm", "namespace": ns, "uid": "src-lost-cm"},
+            "data": {"note": "receipt lost once, target row still committed"},
+        }
+    )
+    jid = "withdraw-e2e-0001"
+    r = client.post(
+        "/api/restore-jobs",
+        json={
+            "job_id": jid,
+            "namespace": ns,
+            "objects": objects,
+            "faults": [{"object_key": "ConfigMap/lost-cm", "lose_receipt_times": 1}],
+        },
+        timeout=10,
+    )
+    check(r.status_code == 201, "withdraw scenario ticket opened")
+    check(r.json()["status"] == "incomplete", "ticket incomplete due to one lost receipt")
+
+    view = client.get(f"/api/restore-jobs/{jid}").json()
+    st = status_map(view)
+    dep_uid = st["Deployment/clean"]["target_uid"]
+    rs_uid = st["ReplicaSet/clean-rs"]["target_uid"]
+    pod_uid = st["Pod/clean-pod"]["target_uid"]
+    check(bool(dep_uid and rs_uid and pod_uid), "Deployment/RS/Pod confirmed UIDs")
+
+    target = client.get("/api/target/objects", params={"namespace": ns}).json()
+    lost_rows = [o for o in target if o["name"] == "lost-cm"]
+    check(len(lost_rows) == 1, "lost-receipt ConfigMap really exists in target")
+    lost_uid = lost_rows[0]["uid"]
+    check(len(target) == 4, f"target has dep/rs/pod + lost-cm row, expected 4, got {len(target)}")
+
+    # Out-of-ticket object depending on the restored Deployment.
+    r = client.post(
+        "/api/target/objects",
+        json={
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "ext-keeper",
+                "namespace": ns,
+                "uid": "ext-keeper-e2e-uid",
+                "ownerReferences": [
+                    {"kind": "Deployment", "name": "clean", "uid": dep_uid}
+                ],
+            },
+        },
+    )
+    check(r.status_code == 201, "planted out-of-ticket dependant ext-keeper")
+
+    preview = client.get(f"/api/restore-jobs/{jid}/withdrawal/preview").json()
+    check(set(preview["planned_deletion_uids"]) == {rs_uid, pod_uid, lost_uid},
+          "preview would delete RS, Pod and the lost ConfigMap")
+    check([o["uid"] for o in preview["retained_owners"]] == [dep_uid],
+          "preview retains referenced Deployment")
+
+    r = client.post(f"/api/restore-jobs/{jid}/withdraw", timeout=10)
+    check(r.status_code == 200, "POST withdraw -> 200")
+    body = r.json()
+    check(body["status"] == "withdrawn", "ticket status is withdrawn")
+    report = body["withdrawal"]
+    check(set(report["deleted_uids"]) == {rs_uid, pod_uid, lost_uid},
+          "deleted UIDs include the lost-receipt object's real UID")
+    check([o["uid"] for o in report["retained_owners"]] == [dep_uid],
+          "retained owner is the Deployment")
+    check([b["uid"] for b in report["blocking_objects"]] == ["ext-keeper-e2e-uid"],
+          "blocking object ext-keeper reported")
+
+    rows = client.get("/api/target/objects", params={"namespace": ns}).json()
+    keys = {(o["kind"], o["name"]) for o in rows}
+    check(keys == {("Deployment", "clean"), ("ConfigMap", "ext-keeper")},
+          f"only retained owner + external blocker survive, got {keys}")
+
+    rep = client.get(f"/api/restore-jobs/{jid}/withdrawal")
+    check(rep.status_code == 200 and len(rep.json()["deleted_uids"]) == 3,
+          "withdrawal report queryable by ticket number")
+
+    r = client.post(f"/api/restore-jobs/{jid}/retry")
+    check(r.status_code == 200 and r.json()["status"] == "withdrawn",
+          "retry after withdrawal returns withdrawn and does not run")
+    rows = client.get("/api/target/objects", params={"namespace": ns}).json()
+    check(len(rows) == 2, "retry did not recreate deleted objects")
+
+
 def phase_pending_tickets(client: httpx.Client) -> None:
     print("\n=== Scenario C: tickets that must survive a restart ===")
     r = client.post(
@@ -217,6 +308,7 @@ def main() -> int:
             check(docs.status_code == 200 and "swagger" in docs.text.lower(), "/docs serves Swagger UI")
             phase_lost_receipt(client)
             phase_collision(client)
+            phase_withdraw(client)
             phase_pending_tickets(client)
 
         print("\n=== Stopping server #1 (simulating container restart) ===")
@@ -256,10 +348,21 @@ def main() -> int:
             body = wait_job(client, "crash-midpass")
             check(body["status"] == "completed", "stale 'running' ticket auto-resumed on startup")
 
+            # Withdrawal survived the restart and stays deactivated.
+            rep = client.get("/api/restore-jobs/withdraw-e2e-0001/withdrawal")
+            check(rep.status_code == 200 and len(rep.json()["deleted_uids"]) == 3,
+                  "withdrawal report + deleted UIDs survive restart")
+            r = client.post("/api/restore-jobs/withdraw-e2e-0001/retry")
+            check(r.status_code == 200 and r.json()["status"] == "withdrawn",
+                  "retry after restart still cannot revive withdrawn ticket")
+            rows = client.get("/api/target/objects", params={"namespace": "cleanup"}).json()
+            check(len(rows) == 2, "withdrawn cleanup set unchanged after restart/retry")
+
             jobs = client.get("/api/restore-jobs").json()
             ids = {j["job_id"] for j in jobs}
             check(
-                {"restore-demo-0001", "restore-collision-0001", "pending-after-restart", "crash-midpass"} <= ids,
+                {"restore-demo-0001", "restore-collision-0001", "pending-after-restart",
+                 "crash-midpass", "withdraw-e2e-0001"} <= ids,
                 "ticket list endpoint shows all tickets",
             )
 

@@ -70,6 +70,14 @@ CREATE TABLE IF NOT EXISTS fault_rules (
     hit_count  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (job_id, match_key)
 );
+
+CREATE TABLE IF NOT EXISTS withdrawals (
+    job_id        TEXT PRIMARY KEY,
+    namespace     TEXT NOT NULL,
+    report        TEXT NOT NULL,
+    deleted_count INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
 """
 
 
@@ -388,3 +396,103 @@ class Store:
                 ),
             )
             self._conn.commit()
+
+    def target_delete_by_uids(self, uids: list[str]) -> int:
+        """Delete target rows by UID. Standalone helper (not used by the
+        atomic withdrawal commit, which batches everything in one txn)."""
+        if not uids:
+            return 0
+        with self._lock:
+            cur = self._conn.executemany(
+                "DELETE FROM target_objects WHERE uid=?", [(u,) for u in uids]
+            )
+            self._conn.commit()
+            return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(uids)
+
+    # ---------------- withdrawals ----------------
+
+    def get_withdrawal(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM withdrawals WHERE job_id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["job_id"],
+            "namespace": row["namespace"],
+            "report": json.loads(row["report"]),
+            "deleted_count": row["deleted_count"],
+            "created_at": row["created_at"],
+        }
+
+    def apply_withdrawal(
+        self,
+        job_id: str,
+        *,
+        namespace: str,
+        deleted_uids: list[str],
+        object_updates: list[dict[str, Any]],
+        report: dict[str, Any],
+        job_message: str,
+        withdrawn_status: str,
+    ) -> dict[str, Any]:
+        """Atomically delete target objects, rewrite ticket object states,
+        deactivate the ticket and persist the withdrawal report.
+
+        All statements share one SQLite transaction. Any failure rolls the
+        whole pass back, so target objects and the ticket keep their prior
+        state. The caller must hold ``self._lock`` (RLock re-entry is fine)
+        and, for same-ticket mutual exclusion, the ticket's processing lock.
+        """
+        now = utcnow_iso()
+        committed_report = {**report, "withdrawn_at": now, "committed": True}
+        report_json = json.dumps(committed_report, ensure_ascii=False)
+        with self._lock:
+            conn = self._conn
+            try:
+                if deleted_uids:
+                    conn.executemany(
+                        "DELETE FROM target_objects WHERE uid=?",
+                        [(u,) for u in deleted_uids],
+                    )
+                for upd in object_updates:
+                    # COALESCE keeps the previously confirmed UID when the
+                    # update does not supply a (newly discovered) one.
+                    conn.execute(
+                        """UPDATE objects
+                           SET status=?,
+                               target_uid=COALESCE(?, target_uid),
+                               message=?,
+                               updated_at=?
+                           WHERE job_id=? AND object_key=?""",
+                        (
+                            upd["status"],
+                            upd.get("target_uid"),
+                            upd.get("message"),
+                            now,
+                            job_id,
+                            upd["object_key"],
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE jobs SET status=?, message=?, updated_at=? WHERE job_id=?",
+                    (withdrawn_status, job_message, now, job_id),
+                )
+                conn.execute(
+                    """INSERT INTO withdrawals(job_id, namespace, report,
+                                               deleted_count, created_at)
+                       VALUES (?,?,?,?,?)""",
+                    (
+                        job_id,
+                        namespace,
+                        report_json,
+                        len(deleted_uids),
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return committed_report

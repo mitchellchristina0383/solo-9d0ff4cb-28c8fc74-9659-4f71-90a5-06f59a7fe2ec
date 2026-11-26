@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -26,6 +27,7 @@ from .config import (
     JOB_COMPLETED_CONFLICTS,
     JOB_INCOMPLETE,
     JOB_RUNNING,
+    JOB_WITHDRAWN,
     ST_ADOPTED,
     ST_CONFLICT,
     ST_CREATED,
@@ -38,6 +40,8 @@ from .config import (
 from .db import ObjectRecord, Store
 from .kube import build_create_manifest, ensure_namespace, object_key
 from .target import ReceiptLost, SimulatedTarget, TargetConflict
+
+logger = logging.getLogger("restore")
 
 
 class JobValidationError(Exception):
@@ -308,6 +312,12 @@ def try_run_job(store: Store, target: SimulatedTarget, job_id: str) -> bool:
 def _run_job(store: Store, target: SimulatedTarget, job_id: str) -> None:
     job = store.get_job(job_id)
     if job is None:
+        return
+    if job["status"] == JOB_WITHDRAWN:
+        # Deactivated by operator withdrawal. This is the ultimate backstop for
+        # retry, identical-ticket resubmission and startup stale-run resume:
+        # never flip the ticket back to running and never create anything.
+        logger.info("ticket %s is withdrawn; refusing to run restore pass", job_id)
         return
     store.set_job_status(job_id, JOB_RUNNING)
 

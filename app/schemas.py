@@ -247,7 +247,8 @@ class ObjectStatusOut(BaseModel):
     status: str = Field(
         description=(
             "pending | waiting_owner | receipt_lost | created | adopted | "
-            "conflict | skipped_conflict | error"
+            "conflict | skipped_conflict | error | withdrawn_deleted | "
+            "withdrawn_retained | withdrawn_discarded"
         )
     )
     target_uid: str | None = Field(description="New UID confirmed in the target, when available.")
@@ -257,10 +258,15 @@ class ObjectStatusOut(BaseModel):
 
 
 class JobOut(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     job_id: str
     namespace: str
     status: str = Field(
-        description="pending | running | incomplete | completed | completed_with_conflicts"
+        description=(
+            "pending | running | incomplete | completed | "
+            "completed_with_conflicts | withdrawn"
+        )
     )
     request_hash: str | None = None
     message: str | None
@@ -268,6 +274,21 @@ class JobOut(BaseModel):
     updated_at: str
     counts: dict[str, int]
     objects: list[ObjectStatusOut]
+    withdrawn: bool = False
+    withdrawal: dict[str, Any] | None = None
+    # Query triad promoted to the top level for by-ticket queries.
+    deleted_uids: list[str] = Field(
+        default_factory=list,
+        description="Target UIDs deleted by withdrawal (empty unless withdrawn).",
+    )
+    retained_owners: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Ticket-born owner objects kept because out-of-ticket objects depend on them.",
+    )
+    blocking_objects: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Out-of-ticket objects whose owner chain forces retention.",
+    )
 
 
 class JobSummaryOut(BaseModel):
@@ -291,3 +312,66 @@ class TargetObjectOut(BaseModel):
     provenance_key: str | None
     manifest: dict[str, Any]
     created_at: str
+
+
+# --------------------------------------------------------------------------- #
+# Withdrawal
+# --------------------------------------------------------------------------- #
+
+
+class ObjectRefOut(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    uid: str
+    kind: str
+    namespace: str
+    name: str
+    object_key: str
+    provenance_job: str | None = None
+    provenance_key: str | None = None
+
+
+class RetainedOwnerOut(ObjectRefOut):
+    blocked_by_uids: list[str] = Field(default_factory=list)
+    blocked_by: list[ObjectRefOut] = Field(default_factory=list)
+    reference_paths: list[list[str]] = Field(
+        default_factory=list,
+        description="Owner-reference paths from each blocker to this owner.",
+    )
+
+
+class BlockingObjectOut(ObjectRefOut):
+    blocks: list[str] = Field(default_factory=list, description="Retained owner `Kind/name`s.")
+    blocks_uids: list[str] = Field(default_factory=list)
+
+
+class WithdrawalReportOut(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    committed: bool = True
+    idempotent: bool | None = None
+    job_id: str
+    namespace: str
+    status: str | None = None
+    withdrawn_at: str | None = None
+    message: str | None = None
+    summary: dict[str, int] = Field(default_factory=dict)
+
+    # The query triad required by the task.
+    deleted_uids: list[str] = Field(default_factory=list)
+    retained_owners: list[RetainedOwnerOut] = Field(default_factory=list)
+    blocking_objects: list[BlockingObjectOut] = Field(default_factory=list)
+
+    # Compatibility / detail aliases.
+    deleted: list[str] = Field(default_factory=list)
+    deleted_objects: list[ObjectRefOut] = Field(default_factory=list)
+    retained_owner_uids: list[str] = Field(default_factory=list)
+    retained_uids: list[str] = Field(default_factory=list)
+    blockers: list[BlockingObjectOut] = Field(default_factory=list)
+    blocking_object_uids: list[str] = Field(default_factory=list)
+    blocker_uids: list[str] = Field(default_factory=list)
+    preserved_external_objects: list[ObjectRefOut] = Field(default_factory=list)
+    external_objects_preserved: list[ObjectRefOut] = Field(default_factory=list)
+    planned_deletion_uids: list[str] | None = None
+    restore_in_progress: bool | None = None
+    job: dict[str, Any] | None = None
